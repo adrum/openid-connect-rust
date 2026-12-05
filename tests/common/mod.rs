@@ -30,6 +30,7 @@ pub fn configure() -> ApplicationBuilder {
             routing.web(|route| {
                 route.get("/auth/{provider}/redirect", redirect);
                 route.get("/auth/{provider}/callback", callback);
+                route.post("/logout", logout);
             });
         })
 }
@@ -54,6 +55,13 @@ async fn callback(Params(provider): Params<Provider>) -> laravel::Result<Json<Va
         "avatar": user.avatar,
         "raw": user.raw,
     })))
+}
+
+async fn logout(request: Request) -> laravel::Result<Redirect> {
+    laravel_openid_connect::logout("acme")
+        .return_to("/goodbye")
+        .redirect(&request)
+        .await
 }
 
 pub fn discovery() -> Value {

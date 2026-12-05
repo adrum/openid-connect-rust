@@ -22,13 +22,17 @@
 //! the user info endpoint's, such as a `roles` claim. A login checks that the ID token was
 //! issued by the provider for this client and is current, and that the user info is for the same
 //! user.
+//!
+//! [`logout`] sends the browser to the provider's end session endpoint.
 
 mod config;
 mod discovery;
 mod driver;
 mod jwt;
+mod logout;
 mod provider;
 
 pub use config::{OpenIdConnectConfig, ProviderConfig};
 pub use discovery::{Issuer, Issuers, Metadata, issuer};
+pub use logout::{PendingLogout, logout};
 pub use provider::OpenIdConnect;
