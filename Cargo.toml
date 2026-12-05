@@ -3,9 +3,13 @@ name = "laravel-openid-connect"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-publish = false
 description = "OpenID Connect providers for Laravel for Rust's social login: discovery, ID token checks, RP-initiated and back-channel logout."
 license = "MIT"
+repository = "https://github.com/adrum/openid-connect-rust"
+readme = "README.md"
+keywords = ["laravel", "oidc", "openid-connect", "oauth2", "sso"]
+categories = ["authentication", "web-programming"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE"]
 
 [dependencies]
 laravel-rust = { version = "0.1.4", default-features = false }
