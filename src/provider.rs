@@ -7,14 +7,16 @@ use laravel::auth::social::Provider;
 use laravel::config::{Config, Env};
 use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
+use laravel::http::middleware::PreventRequestForgery;
 use laravel::prelude::*;
 
 use crate::OpenIdConnectConfig;
 use crate::discovery::{self, Issuer, Issuers};
 use crate::driver::OpenIdDriver;
+use crate::logout;
 
 /// The OpenID Connect service provider. It registers each configured provider with social login,
-/// and a tick that discovers them in the server and queue workers.
+/// a tick that discovers them in the server and queue workers, and the back-channel logout route.
 ///
 /// ```ignore
 /// laravel::Application::configure().with_providers(|providers| {
@@ -48,5 +50,10 @@ impl ServiceProvider for OpenIdConnect {
             .name("openid-connect:discover")
             .immediately()
             .jitter(5.minutes());
+        app.routing().web(|route| {
+            route
+                .post("/auth/{provider}/backchannel-logout", logout::backchannel)
+                .without_middleware::<PreventRequestForgery>();
+        });
     }
 }

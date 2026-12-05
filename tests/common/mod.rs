@@ -7,6 +7,8 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::http::client::{self, HttpFake};
 use laravel::testing::prelude::*;
 use laravel_openid_connect::OpenIdConnect;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{Value, json};
 
 pub const ISSUER: &str = "https://id.example.test";
@@ -105,6 +107,7 @@ pub fn provider(claims: Value, user_info: Value) -> HttpFake {
             }),
         )
         .with("id.example.test/oauth/user", user_info)
+        .with("id.example.test/oauth/jwks", json!({ "keys": [signing_jwk()] }))
         .prevent_stray_requests()
 }
 
@@ -116,6 +119,36 @@ pub fn unsigned_jwt(claims: &Value) -> String {
         encode(&json!({ "alg": "RS256", "typ": "JWT" })),
         encode(claims)
     )
+}
+
+fn signing_key() -> SigningKey {
+    SigningKey::from_slice(&[7u8; 32]).unwrap()
+}
+
+pub fn signing_jwk() -> Value {
+    let point = signing_key().verifying_key().to_sec1_point(false);
+    let bytes = point.as_bytes();
+    json!({
+        "kty": "EC",
+        "crv": "P-256",
+        "kid": "key-1",
+        "alg": "ES256",
+        "use": "sig",
+        "x": URL_SAFE_NO_PAD.encode(&bytes[1..33]),
+        "y": URL_SAFE_NO_PAD.encode(&bytes[33..65]),
+    })
+}
+
+/// A JWT signed with the provider's ES256 key.
+pub fn signed_jwt(claims: &Value) -> String {
+    let input = format!(
+        "{}.{}",
+        encode(&json!({ "alg": "ES256", "typ": "logout+jwt", "kid": "key-1" })),
+        encode(claims)
+    );
+    let signature: Signature = signing_key().sign(input.as_bytes());
+
+    format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
 }
 
 pub fn encode(value: &Value) -> String {

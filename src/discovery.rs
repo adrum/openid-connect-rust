@@ -4,10 +4,17 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use laravel::auth::social::{self, Provider};
 use laravel::http::client;
 use serde::Deserialize;
+
+use crate::jwt::{Jwk, JwkSet};
+
+/// How long a key set may be reused before an unknown `kid` refetches it, so a burst of forged
+/// tokens can't make every request fetch the keys again...
+const KEYS_REFETCH_AFTER: Duration = Duration::from_secs(60);
 
 /// What a provider's discovery document says about it.
 #[derive(Debug, Clone, Deserialize)]
@@ -32,6 +39,7 @@ pub struct Issuer {
     provider: Provider,
     url: String,
     metadata: RwLock<Option<Arc<Metadata>>>,
+    keys: RwLock<Option<(Arc<JwkSet>, Instant)>>,
     discovering: AtomicBool,
 }
 
@@ -41,6 +49,7 @@ impl Issuer {
             provider,
             url: url.into(),
             metadata: RwLock::new(None),
+            keys: RwLock::new(None),
             discovering: AtomicBool::new(false),
         }
     }
@@ -118,6 +127,42 @@ impl Issuer {
         if started.is_err() {
             self.discovering.store(false, Ordering::Release);
         }
+    }
+
+    /// The key that signed a token with this `kid` and `alg`. A key the cached set lacks refetches
+    /// the set, at most once a minute, since providers rotate their keys.
+    pub(crate) async fn key(&self, kid: Option<&str>, alg: &str) -> Result<Jwk, social::Error> {
+        let cached = self.keys.read().expect("keys lock").clone();
+        if let Some((keys, fetched_at)) = &cached {
+            if let Some(key) = keys.find(kid, alg) {
+                return Ok(key.clone());
+            }
+            if fetched_at.elapsed() < KEYS_REFETCH_AFTER {
+                return Err(self.unknown_key(kid));
+            }
+        }
+
+        let keys = self.fetch_keys().await?;
+        keys.find(kid, alg).cloned().ok_or_else(|| self.unknown_key(kid))
+    }
+
+    async fn fetch_keys(&self) -> Result<Arc<JwkSet>, social::Error> {
+        let metadata = self.ensure().await?;
+        let keys: JwkSet = client::get(&metadata.jwks_uri)
+            .accept_json()
+            .ensure_successful()
+            .send()
+            .await
+            .and_then(|response| response.json())
+            .map_err(|error| self.error(format!("couldn't read the keys at {}: {error}", metadata.jwks_uri)))?;
+
+        let keys = Arc::new(keys);
+        *self.keys.write().expect("keys lock") = Some((keys.clone(), Instant::now()));
+        Ok(keys)
+    }
+
+    fn unknown_key(&self, kid: Option<&str>) -> social::Error {
+        self.error(format!("has no signing key `{}`", kid.unwrap_or("without a kid")))
     }
 
     pub(crate) fn error(&self, message: impl std::fmt::Display) -> social::Error {

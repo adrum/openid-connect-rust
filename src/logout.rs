@@ -1,10 +1,20 @@
-//! RP-initiated logout, which sends the browser to the provider's end session endpoint.
+//! Logging out at the provider: RP-initiated logout, which sends the browser to the provider's
+//! end session endpoint, and back-channel logout, where the provider tells this application that a
+//! user's session there ended.
 
 use laravel::auth::social::Provider;
+use laravel::event::Event;
 use laravel::http::{Redirect, Request};
+use laravel::prelude::*;
+use serde_json::{Value, json};
 use url::Url;
 
 use crate::discovery::issuer;
+use crate::driver::now;
+use crate::jwt::{self, Jws};
+
+/// The event a logout token must carry (Back-Channel Logout 2.4).
+const LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
 
 /// Starts a logout at the provider, after the application has logged the user out itself.
 ///
@@ -117,4 +127,124 @@ fn leave_for(request: &Request, url: String) -> Redirect {
     }
 
     Redirect::to(url)
+}
+
+/// A provider ended a user's session there, and told this application with a verified logout
+/// token (OpenID Connect Back-Channel Logout). Listen for it to end the matching local sessions:
+/// the user whose `provider_id` is `subject`, or the sessions that logged in with `session`.
+#[derive(Debug, Clone, Event)]
+pub struct BackchannelLogout {
+    pub provider: Provider,
+    /// The user's ID at the provider, the `sub` that social login returned as the profile's `id`.
+    pub subject: Option<String>,
+    /// The provider's session that ended, the `sid` claim of the ID token at login.
+    pub session: Option<String>,
+}
+
+#[laravel::input]
+pub struct LogoutTokenForm {
+    logout_token: Option<String>,
+}
+
+/// `POST /auth/{provider}/backchannel-logout`: receives a logout token from the provider, verifies
+/// it, and dispatches [`BackchannelLogout`]. Register the URL with the provider as the client's
+/// back-channel logout URI.
+pub async fn backchannel(Params(provider): Params<Provider>, request: Request) -> laravel::Result<Response> {
+    let form: LogoutTokenForm = request.parse().unwrap_or(LogoutTokenForm { logout_token: None });
+    let Some(token) = form.logout_token else {
+        return Ok(refuse("The request has no logout_token."));
+    };
+
+    let event = match verify(&provider, &token).await {
+        Ok(event) => event,
+        Err(problem) => {
+            tracing::warn!("refused a back-channel logout from {provider}: the logout token {problem}");
+            return Ok(refuse(&format!("The logout token {problem}.")));
+        }
+    };
+    if let Err(error) = event.dispatch().await {
+        laravel::report(error);
+        return Ok(refuse("The logout failed."));
+    }
+
+    Ok((StatusCode::OK, [("cache-control", "no-store")]).into_response())
+}
+
+/// Checks a logout token as Back-Channel Logout 2.6 requires, and returns the logout it asks for.
+async fn verify(provider: &Provider, token: &str) -> Result<BackchannelLogout, String> {
+    let issuer = issuer(provider.clone())
+        .await
+        .map_err(|_| "is for an unknown provider".to_owned())?;
+    let metadata = issuer.ensure().await.map_err(|error| error.to_string())?;
+    let client_id = laravel::config()
+        .social
+        .client(provider.as_str())
+        .map(|client| client.client_id.clone())
+        .ok_or("is for a provider without a client ID")?;
+
+    let jws = Jws::decode(token)?;
+    if !jwt::ALGORITHMS.contains(&jws.header.alg.as_str()) {
+        return Err(format!("is signed with `{}`, which isn't accepted", jws.header.alg));
+    }
+    if jws
+        .header
+        .typ
+        .as_deref()
+        .is_some_and(|typ| !typ.eq_ignore_ascii_case("logout+jwt") && !typ.eq_ignore_ascii_case("jwt"))
+    {
+        return Err("isn't a logout token".into());
+    }
+    let key = issuer
+        .key(jws.header.kid.as_deref(), &jws.header.alg)
+        .await
+        .map_err(|error| error.to_string())?;
+    jws.verify(&key)?;
+
+    let claims = &jws.claims;
+    jwt::check_claims(claims, &metadata.issuer, &client_id, now())?;
+    if !claims
+        .get("events")
+        .and_then(|events| events.get(LOGOUT_EVENT))
+        .is_some_and(Value::is_object)
+    {
+        return Err("has no back-channel logout event".into());
+    }
+    if claims.get("nonce").is_some() {
+        return Err("has a nonce".into());
+    }
+    let subject = string(claims, "sub");
+    let session = string(claims, "sid");
+    if subject.is_none() && session.is_none() {
+        return Err("names neither a user nor a session".into());
+    }
+    let jti = string(claims, "jti").ok_or("has no `jti`")?;
+    let first_use = laravel::cache::add(&format!("openid-connect:jti:{provider}:{jti}"), true, 10.minutes())
+        .await
+        .map_err(|error| format!("couldn't be checked for replays: {error}"))?;
+    if !first_use {
+        return Err("was already used".into());
+    }
+
+    Ok(BackchannelLogout {
+        provider: provider.clone(),
+        subject,
+        session,
+    })
+}
+
+fn string(claims: &Value, name: &str) -> Option<String> {
+    claims
+        .get(name)?
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn refuse(description: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        [("cache-control", "no-store")],
+        Json(json!({ "error": "invalid_request", "error_description": description })),
+    )
+        .into_response()
 }

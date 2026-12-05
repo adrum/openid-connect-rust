@@ -23,7 +23,9 @@
 //! issued by the provider for this client and is current, and that the user info is for the same
 //! user.
 //!
-//! [`logout`] sends the browser to the provider's end session endpoint.
+//! [`logout`] sends the browser to the provider's end session endpoint, and the package's
+//! `POST /auth/{provider}/backchannel-logout` route dispatches [`BackchannelLogout`] when the
+//! provider ends a session.
 
 mod config;
 mod discovery;
@@ -34,5 +36,5 @@ mod provider;
 
 pub use config::{OpenIdConnectConfig, ProviderConfig};
 pub use discovery::{Issuer, Issuers, Metadata, issuer};
-pub use logout::{PendingLogout, logout};
+pub use logout::{BackchannelLogout, PendingLogout, backchannel, logout};
 pub use provider::OpenIdConnect;

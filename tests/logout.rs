@@ -1,9 +1,25 @@
 mod common;
 
-use common::{CLIENT_ID, id_token_claims, provider};
+use common::{CLIENT_ID, ISSUER, id_token_claims, provider, signed_jwt};
+use laravel::event;
 use laravel::testing::prelude::*;
-use serde_json::json;
+use laravel_openid_connect::BackchannelLogout;
+use serde_json::{Value, json};
 use url::Url;
+
+fn logout_claims() -> Value {
+    let now = laravel::now().timestamp().as_second();
+    json!({
+        "iss": ISSUER,
+        "aud": CLIENT_ID,
+        "iat": now,
+        "exp": now + 120,
+        "jti": "logout-1",
+        "sub": "42",
+        "sid": "op-session-1",
+        "events": { "http://schemas.openid.net/event/backchannel-logout": {} },
+    })
+}
 
 #[laravel::test(app = common::create)]
 async fn logging_out_goes_to_the_end_session_endpoint(app: Application) {
@@ -34,4 +50,90 @@ async fn an_inertia_logout_leaves_with_a_full_page_load(app: Application) {
             .unwrap()
             .starts_with("https://id.example.test/oauth/logout?")
     );
+}
+
+#[laravel::test(app = common::create)]
+async fn a_verified_logout_token_dispatches_the_logout(app: Application) {
+    let _provider = provider(id_token_claims(), json!({}));
+    let events = event::fake();
+
+    app.post("/auth/acme/backchannel-logout")
+        .form([("logout_token", signed_jwt(&logout_claims()))])
+        .await
+        .assert_ok()
+        .assert_header("cache-control", "no-store");
+
+    events.assert_dispatched_where::<BackchannelLogout>(|logout| {
+        logout.provider == "acme"
+            && logout.subject.as_deref() == Some("42")
+            && logout.session.as_deref() == Some("op-session-1")
+    });
+}
+
+#[laravel::test(app = common::create)]
+async fn a_logout_token_works_once(app: Application) {
+    let _provider = provider(id_token_claims(), json!({}));
+    let events = event::fake();
+    let token = signed_jwt(&logout_claims());
+
+    app.post("/auth/acme/backchannel-logout")
+        .form([("logout_token", &token)])
+        .await
+        .assert_ok();
+    app.post("/auth/acme/backchannel-logout")
+        .form([("logout_token", &token)])
+        .await
+        .assert_status(400);
+
+    events.assert_dispatched_times::<BackchannelLogout>(1);
+}
+
+#[laravel::test(app = common::create)]
+async fn invalid_logout_tokens_are_refused(app: Application) {
+    let _provider = provider(id_token_claims(), json!({}));
+    let events = event::fake();
+
+    let mut tampered = signed_jwt(&logout_claims());
+    tampered.replace_range(tampered.len() - 4.., "AAAA");
+
+    let mut without_event = logout_claims();
+    without_event["events"] = json!({});
+
+    let mut with_nonce = logout_claims();
+    with_nonce["nonce"] = json!("n-0S6_WzA2Mj");
+
+    let mut for_another_client = logout_claims();
+    for_another_client["aud"] = json!("someone-else");
+
+    let mut for_nobody = logout_claims();
+    let claims = for_nobody.as_object_mut().unwrap();
+    claims.remove("sub");
+    claims.remove("sid");
+
+    let unsigned = format!(
+        "{}.{}.",
+        common::encode(&json!({ "alg": "none" })),
+        common::encode(&logout_claims())
+    );
+
+    for (token, problem) in [
+        (tampered, "invalid signature"),
+        (signed_jwt(&without_event), "no back-channel logout event"),
+        (signed_jwt(&with_nonce), "nonce"),
+        (signed_jwt(&for_another_client), "isn't meant for this application"),
+        (signed_jwt(&for_nobody), "neither a user nor a session"),
+        (unsigned, "`none`"),
+    ] {
+        let response = app
+            .post("/auth/acme/backchannel-logout")
+            .form([("logout_token", token)])
+            .await;
+
+        response.assert_status(400);
+        let description = response.json()["error_description"].as_str().unwrap().to_owned();
+        assert!(description.contains(problem), "{description} should mention {problem}");
+    }
+
+    app.post("/auth/acme/backchannel-logout").await.assert_status(400);
+    events.assert_not_dispatched::<BackchannelLogout>();
 }
