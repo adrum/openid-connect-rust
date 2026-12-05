@@ -1,0 +1,143 @@
+//! The OpenID Connect providers users can log in with, a config section read from the environment.
+//!
+//! `OIDC_PROVIDERS` names the providers, and each reads its issuer and options from variables named
+//! after it, as social login reads its client:
+//!
+//! ```ini
+//! OIDC_PROVIDERS=acme
+//!
+//! ACME_ISSUER=https://id.example.com
+//! ACME_SCOPES=roles
+//! ACME_CLIENT_ID=
+//! ACME_CLIENT_SECRET=
+//! ```
+//!
+//! The application may also add or change providers in `with_config`:
+//!
+//! ```ignore
+//! .with_config(|config, _| {
+//!     config
+//!         .section_mut::<laravel_openid_connect::OpenIdConnectConfig>()
+//!         .providers
+//!         .insert("okta".into(), laravel_openid_connect::ProviderConfig::new("https://example.okta.com"));
+//! })
+//! ```
+
+use std::collections::BTreeMap;
+
+use laravel::config::Env;
+
+/// The scopes every login asks for, which return the standard profile claims.
+pub(crate) const DEFAULT_SCOPES: [&str; 3] = ["openid", "email", "profile"];
+
+/// The OpenID Connect providers, by the name social login knows each by.
+#[derive(Debug, Clone, Default)]
+pub struct OpenIdConnectConfig {
+    pub providers: BTreeMap<String, ProviderConfig>,
+}
+
+/// One OpenID Connect provider.
+#[derive(Debug, Clone)]
+pub struct ProviderConfig {
+    /// The issuer identifier, such as `https://id.example.com`. Discovery reads
+    /// `{issuer}/.well-known/openid-configuration`, and the document's `issuer` must equal this
+    /// exactly. Read from `{PROVIDER}_ISSUER`.
+    pub issuer: String,
+    /// Scopes every login asks for besides `openid`, `email`, and `profile`, such as `roles`.
+    /// Read from `{PROVIDER}_SCOPES`, separated by spaces or commas.
+    pub scopes: Vec<String>,
+    /// Whether to add the user info endpoint's claims to the profile. Read from
+    /// `{PROVIDER}_USER_INFO`, on by default.
+    pub user_info: bool,
+    /// Where the provider sends the browser after a [`logout`](crate::logout), unless the logout
+    /// names another place. A path is relative to the application's URL. Read from
+    /// `{PROVIDER}_POST_LOGOUT_REDIRECT_URI`.
+    pub post_logout_redirect: Option<String>,
+}
+
+impl ProviderConfig {
+    #[must_use]
+    pub fn new(issuer: impl Into<String>) -> Self {
+        Self {
+            issuer: issuer.into(),
+            scopes: Vec::new(),
+            user_info: true,
+            post_logout_redirect: None,
+        }
+    }
+
+    /// The scopes every login asks for, the defaults first.
+    pub(crate) fn all_scopes(&self) -> Vec<String> {
+        let mut scopes: Vec<String> = DEFAULT_SCOPES.map(str::to_owned).to_vec();
+        for scope in &self.scopes {
+            if !scopes.contains(scope) {
+                scopes.push(scope.clone());
+            }
+        }
+        scopes
+    }
+}
+
+impl OpenIdConnectConfig {
+    pub(crate) fn from_env(env: &Env) -> Self {
+        let names: String = env.get("OIDC_PROVIDERS").unwrap_or_default();
+        let providers = names
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| Some((name.to_owned(), provider_from_env(env, name)?)))
+            .collect();
+
+        Self { providers }
+    }
+}
+
+fn provider_from_env(env: &Env, name: &str) -> Option<ProviderConfig> {
+    let prefix = env_prefix(name);
+    let Some(issuer) = env.get::<String>(&format!("{prefix}_ISSUER")) else {
+        tracing::warn!("set {prefix}_ISSUER to log in with the `{name}` OpenID Connect provider");
+        return None;
+    };
+    let scopes: String = env.get(&format!("{prefix}_SCOPES")).unwrap_or_default();
+
+    Some(ProviderConfig {
+        issuer,
+        scopes: scopes
+            .split([' ', ','])
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        user_info: env.get(&format!("{prefix}_USER_INFO")).unwrap_or(true),
+        post_logout_redirect: env.get(&format!("{prefix}_POST_LOGOUT_REDIRECT_URI")),
+    })
+}
+
+/// The prefix of a provider's variables, as social login spells it: `acme-id` reads `ACME_ID_*`.
+fn env_prefix(name: &str) -> String {
+    name.to_ascii_uppercase().replace('-', "_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn providers_read_their_settings_from_variables_named_after_them() {
+        let config = OpenIdConnectConfig::from_env(&Env::from_iter([
+            ("OIDC_PROVIDERS", "acme-id, okta,missing"),
+            ("ACME_ID_ISSUER", "https://id.example.com"),
+            ("ACME_ID_SCOPES", "roles, openid"),
+            ("ACME_ID_POST_LOGOUT_REDIRECT_URI", "/goodbye"),
+            ("OKTA_ISSUER", "https://example.okta.com"),
+            ("OKTA_USER_INFO", "false"),
+        ]));
+
+        let acme = &config.providers["acme-id"];
+        assert_eq!(acme.issuer, "https://id.example.com");
+        assert_eq!(acme.all_scopes(), ["openid", "email", "profile", "roles"]);
+        assert_eq!(acme.post_logout_redirect.as_deref(), Some("/goodbye"));
+        assert!(acme.user_info);
+        assert!(!config.providers["okta"].user_info);
+        assert!(!config.providers.contains_key("missing"));
+    }
+}
